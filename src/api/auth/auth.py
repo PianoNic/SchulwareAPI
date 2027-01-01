@@ -15,6 +15,8 @@ import string
 from urllib.parse import parse_qs, urlencode, urlparse
 
 import httpx
+
+from src.api.url_guard import safe_async_client
 from bs4 import BeautifulSoup
 from dotenv import load_dotenv
 
@@ -94,12 +96,13 @@ async def exchange_code_for_tokens(auth_code: str, code_verifier: str, base_url:
     """
     if not base_url:
         raise ValueError("base_url is required for exchange_code_for_tokens")
-    httpx_client = httpx.AsyncClient(
+    httpx_client = safe_async_client(
         headers={
             "User-Agent": "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/135.0.0.0 Safari/537.36 OPR/120.0.0.0",
             "Accept-Language": "de-DE,de;q=0.9,en-US;q=0.8,en;q=0.7",
             "Upgrade-Insecure-Requests": "1",
         },
+        follow_redirects=False,
     )
 
     token_url = f"{base_url.rstrip('/')}/token.php"
@@ -156,7 +159,7 @@ async def exchange_code_for_tokens(auth_code: str, code_verifier: str, base_url:
 
 async def refresh_mobile_tokens(refresh_token: str, device_id: str, base_url: str) -> tuple[str | None, str | None, str | None]:
     """Trade a refresh token for new mobile tokens. Returns (access_token, refresh_token, error); some schools refuse with `biometric_required`."""
-    async with httpx.AsyncClient(timeout=20) as client:
+    async with safe_async_client(timeout=20, follow_redirects=False) as client:
         try:
             response = await client.post(f"{base_url.rstrip('/')}/token.php", data={"grant_type": "refresh_token", "refresh_token": refresh_token, "client_id": SCHULNETZ_CLIENT_ID, "device_id": device_id})
             body = response.json()

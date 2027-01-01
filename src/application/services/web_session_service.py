@@ -1,7 +1,17 @@
-import httpx
+import asyncio
+import os
 import re
+from email.message import Message
+from email.utils import collapse_rfc2231_value
+from urllib.parse import quote, urljoin
 
+import httpx
 from bs4 import BeautifulSoup
+from src.api.url_guard import (
+    MAX_DOWNLOAD_BYTES,
+    safe_async_client,
+    validate_relative_download_url,
+)
 from src.infrastructure.logging_config import get_logger
 
 logger = get_logger("web_session")
@@ -29,7 +39,7 @@ async def discover_web_oauth(schulnetz_base_url: str) -> tuple[str, dict[str, st
     lands on `/` and renders the full dashboard (with id/transid) — unlike
     authorize.php, whose callback returns to itself on a bare page.
     """
-    async with httpx.AsyncClient(headers=WEB_HEADERS, follow_redirects=True, timeout=30.0) as client:
+    async with safe_async_client(headers=WEB_HEADERS, follow_redirects=True, timeout=30.0) as client:
         r = await client.get(f"{schulnetz_base_url}/")
         anon: dict[str, str] = {}
         for resp in r.history + [r]:
@@ -67,7 +77,7 @@ async def capture_web_session(
 
     logger.info("Delivering web OAuth callback to Schulnetz")
 
-    async with httpx.AsyncClient(headers=WEB_HEADERS, follow_redirects=True, timeout=30.0, cookies=seed_cookies or {}) as client:
+    async with safe_async_client(headers=WEB_HEADERS, follow_redirects=True, timeout=30.0, cookies=seed_cookies or {}) as client:
         try:
             response = await client.get(callback_url)
             cookies = _collect(response)
@@ -180,7 +190,7 @@ async def scrape_page(schulnetz_base_url: str, cookies: dict[str, str], pageid: 
         if client is not None:
             response = await client.get(url, params=params, headers=headers)
         else:
-            async with httpx.AsyncClient(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as own:
+            async with safe_async_client(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as own:
                 response = await own.get(url, params=params)
 
         if response.status_code == 200:
@@ -196,12 +206,65 @@ async def scrape_page(schulnetz_base_url: str, cookies: dict[str, str], pageid: 
         logger.error(f"Failed to scrape pageid={pageid}: {type(e).__name__}")
         return None
 
+_MAX_DOWNLOAD_REDIRECTS = 10
+
+
 def _filename_from_disposition(disposition: str | None, fallback: str) -> str:
-    """Pull the filename out of a Content-Disposition header, else use fallback."""
+    """Pull a sanitized basename out of a Content-Disposition header, else use fallback.
+
+    Uses quote-aware RFC 2231 / RFC 5987 parameter parsing via ``email.message.Message``,
+    preferring ``filename*`` over legacy ``filename`` without double-decoding plain values.
+    """
     if not disposition:
         return fallback
-    m = re.search(r'filename\*?=(?:UTF-8\'\')?"?([^";]+)"?', disposition)
-    return m.group(1).strip() if m else fallback
+    safe_disp = disposition.replace("\r", " ").replace("\n", " ")
+    msg = Message()
+    msg["content-disposition"] = safe_disp
+    params = msg.get_params(header="content-disposition", unquote=True) or []
+
+    ext_value: str | None = None
+    plain_value: str | None = None
+    for name, val in params:
+        if name.lower() != "filename":
+            continue
+        if isinstance(val, tuple):
+            # RFC 2231 / RFC 5987 extended parameter (filename*=charset'lang'value)
+            decoded = collapse_rfc2231_value(val)
+            if decoded:
+                ext_value = decoded
+        elif isinstance(val, str) and val and plain_value is None:
+            plain_value = val
+
+    raw = ext_value or plain_value
+    if not raw:
+        return fallback
+
+    cleaned = "".join(ch for ch in raw if ord(ch) >= 32 and ch not in ('"', "'"))
+    cleaned = re.sub(r"\s+", " ", os.path.basename(cleaned.replace("\\", "/"))).strip()
+    if not cleaned or cleaned in (".", ".."):
+        return fallback
+    return cleaned
+
+
+def build_content_disposition(filename: str, fallback: str = "document") -> str:
+    """Build a Latin-1-safe Content-Disposition header with ASCII fallback and RFC 5987 filename*."""
+    safe_name = "".join(ch for ch in (filename or "") if ord(ch) >= 32 and ch not in ('"', "'"))
+    safe_name = re.sub(r"\s+", " ", os.path.basename(safe_name.replace("\\", "/"))).strip()
+    if not safe_name or safe_name in (".", ".."):
+        safe_name = fallback
+
+    ascii_fallback = "".join(ch if 32 <= ord(ch) < 127 else "_" for ch in safe_name).strip()
+    if not ascii_fallback or ascii_fallback in (".", "..") or set(ascii_fallback) == {"_"}:
+        _, ext = os.path.splitext(safe_name)
+        ascii_ext = "".join(ch for ch in ext if 32 <= ord(ch) < 127 and ch not in ('"', "'", ";"))
+        ascii_fallback = f"{fallback}{ascii_ext}" if ascii_ext.startswith(".") else fallback
+
+    try:
+        safe_name.encode("ascii")
+        return f'attachment; filename="{ascii_fallback}"'
+    except UnicodeEncodeError:
+        encoded = quote(safe_name, safe="")
+        return f'attachment; filename="{ascii_fallback}"; filename*=UTF-8\'\'{encoded}'
 
 
 async def download_file(
@@ -209,6 +272,10 @@ async def download_file(
     cookies: dict[str, str],
     download_url: str,
     user_agent: str | None = None,
+    *,
+    client: httpx.AsyncClient | None = None,
+    max_bytes: int | None = None,
+    timeout: float = 60.0,
 ) -> tuple[bytes, str, str] | None:
     """Fetch a filestore document's raw bytes using the stored web session.
 
@@ -222,11 +289,18 @@ async def download_file(
     Returns:
         (content, content_type, filename) or None if the session expired / failed.
     """
-    url = f"{schulnetz_base_url}/{download_url.lstrip('/')}"
+    try:
+        current_url = validate_relative_download_url(schulnetz_base_url, download_url)
+    except ValueError:
+        logger.warning("Download rejected due to invalid relative download_url")
+        return None
+
+    limit = MAX_DOWNLOAD_BYTES if max_bytes is None else max_bytes
     headers = {
         **WEB_HEADERS,
         "Referer": f"{schulnetz_base_url}/",
         "Sec-Fetch-Site": "same-origin",
+        "Accept-Encoding": "identity",
     }
     # Schulnetz binds the PHPSESSID to the UA that created it. The refresh runner
     # mints the session in a browser using the account UA, so the scrape must
@@ -234,25 +308,73 @@ async def download_file(
     if user_agent:
         headers["User-Agent"] = user_agent
 
-    async with httpx.AsyncClient(headers=headers, cookies=cookies, follow_redirects=True, timeout=60.0) as client:
-        try:
-            response = await client.get(url)
-            if response.status_code != 200 or _is_login_page(str(response.url)):
-                logger.warning(f"Download failed (status {response.status_code})")
-                return None
+    async def _run_download(active_client: httpx.AsyncClient) -> tuple[bytes, str, str] | None:
+        url = current_url
+        for _ in range(_MAX_DOWNLOAD_REDIRECTS + 1):
+            async with active_client.stream("GET", url, headers=headers) as response:
+                # Handle redirects manually without buffering intermediate 3xx response bodies.
+                if response.status_code in (301, 302, 303, 307, 308):
+                    location = (response.headers.get("location") or "").strip()
+                    if not location:
+                        logger.warning("Download redirect missing Location header")
+                        return None
+                    url = urljoin(str(response.url), location)
+                    if _is_login_page(url):
+                        logger.warning("Download redirected to login page — session expired")
+                        return None
+                    continue
 
-            content_type = response.headers.get("content-type", "application/octet-stream")
-            # An HTML body means we were bounced to a login/error page, not a file.
-            if content_type.startswith("text/html"):
-                logger.warning("Download returned HTML — session likely expired")
-                return None
+                if response.status_code != 200 or _is_login_page(str(response.url)):
+                    logger.warning(f"Download failed (status {response.status_code})")
+                    return None
 
-            filename = _filename_from_disposition(
-                response.headers.get("content-disposition"), "document")
-            return response.content, content_type, filename
-        except Exception as e:
-            logger.error(f"Failed to download file: {type(e).__name__}")
-            return None
+                content_type = response.headers.get("content-type", "application/octet-stream")
+                # An HTML body means we were bounced to a login/error page, not a file.
+                if content_type.startswith("text/html"):
+                    logger.warning("Download returned HTML — session likely expired")
+                    return None
+
+                content_encoding = (response.headers.get("content-encoding") or "").strip().lower()
+                if content_encoding and content_encoding != "identity":
+                    logger.warning("Download rejected unsupported Content-Encoding")
+                    return None
+
+                cl_header = response.headers.get("content-length")
+                if cl_header is not None:
+                    try:
+                        if int(cl_header) > limit:
+                            logger.warning("Download exceeds maximum allowed size")
+                            return None
+                    except ValueError:
+                        pass
+
+                chunks: list[bytes] = []
+                total = 0
+                async for chunk in response.aiter_raw(chunk_size=65536):
+                    total += len(chunk)
+                    if total > limit:
+                        logger.warning("Download stream exceeded maximum allowed size")
+                        return None
+                    chunks.append(chunk)
+
+                filename = _filename_from_disposition(
+                    response.headers.get("content-disposition"), "document"
+                )
+                return b"".join(chunks), content_type, filename
+
+        logger.warning("Download exceeded maximum redirect hops")
+        return None
+
+    try:
+        if client is not None:
+            return await asyncio.wait_for(_run_download(client), timeout=timeout)
+        async with safe_async_client(
+            headers=headers, cookies=cookies, follow_redirects=False, timeout=timeout
+        ) as own:
+            return await asyncio.wait_for(_run_download(own), timeout=timeout)
+    except Exception as e:
+        logger.error(f"Failed to download file: {type(e).__name__}")
+        return None
 
 
 async def validate_session(schulnetz_base_url: str, cookies: dict[str, str], session_id: str, transid: str, user_agent: str | None = None) -> bool:
@@ -314,7 +436,7 @@ async def fetch_scheduler_data(schulnetz_base_url: str, cookies: dict[str, str],
     if user_agent:
         headers["User-Agent"] = user_agent
 
-    async with httpx.AsyncClient(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as client:
+    async with safe_async_client(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as client:
         try:
             response = await client.get(url, params=params)
             if response.status_code == 200:
@@ -368,7 +490,7 @@ async def save_semid(schulnetz_base_url: str, cookies: dict[str, str], session_i
         if client is not None:
             response = await client.post(url, params=params, content=body, headers=headers)
         else:
-            async with httpx.AsyncClient(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as own:
+            async with safe_async_client(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as own:
                 response = await own.post(url, params=params, content=body)
         return response.status_code == 200
     except Exception as e:

@@ -19,7 +19,7 @@ from urllib.parse import urlparse
 import httpx
 from firebase_messaging import FcmPushClient, FcmRegisterConfig
 
-from src.api.url_guard import is_safe_base_url
+from src.api.url_guard import DNS_RESOLVE_TIMEOUT, resolve_public_target, safe_async_client
 from src.infrastructure.logging_config import get_logger
 
 logger = get_logger("push_relay")
@@ -41,13 +41,30 @@ def sign(secret: str, body: bytes) -> str:
     return hmac.new(secret.encode(), body, hashlib.sha256).hexdigest()
 
 
+def _allowed_callback_hosts() -> set[str]:
+    return {h.strip().rstrip(".").lower() for h in os.getenv("PUSH_CALLBACK_ALLOWED_HOSTS", "").split(",") if h.strip()}
+
+
 def is_allowed_callback(url: str) -> bool:
     """A public http(s) URL, or one whose host the operator allowed via PUSH_CALLBACK_ALLOWED_HOSTS."""
-    allowed = {h.strip().lower() for h in os.getenv("PUSH_CALLBACK_ALLOWED_HOSTS", "").split(",") if h.strip()}
-    parsed = urlparse(url or "")
-    if parsed.scheme in ("http", "https") and (parsed.hostname or "").lower() in allowed:
+    try:
+        resolve_public_target(
+            url,
+            allowed_hosts=_allowed_callback_hosts(),
+            allow_query_or_fragment=True,
+            require_dns_for_allowed=False,
+        )
         return True
-    return is_safe_base_url(url)
+    except (ValueError, OSError):
+        return False
+
+
+async def is_allowed_callback_async(url: str, *, timeout: float = DNS_RESOLVE_TIMEOUT) -> bool:
+    """Async off-loop check for ``is_allowed_callback`` with bounded DNS timeout."""
+    try:
+        return await asyncio.wait_for(asyncio.to_thread(is_allowed_callback, url), timeout=timeout)
+    except asyncio.TimeoutError:
+        return False
 
 
 @dataclass
@@ -76,7 +93,7 @@ class PushRelay:
 
     async def listen(self, listener_id: str, credentials: dict, callback_url: str, secret: str) -> bool:
         """Start (or replace) the listener; False when an identical one is already running."""
-        if not is_allowed_callback(callback_url):
+        if not await is_allowed_callback_async(callback_url):
             raise PushRelayError("callback_url is not an allowed target")
         async with self._lock:
             current = self._listeners.get(listener_id)
@@ -117,7 +134,11 @@ class PushRelay:
     async def _forward(self, listener_id: str, listener: _Listener, notification: dict, persistent_id: str) -> None:
         body = json.dumps({"listener_id": listener_id, "persistent_id": persistent_id, "notification": notification}).encode()
         headers = {"Content-Type": "application/json", SIGNATURE_HEADER: sign(listener.secret, body)}
-        http = self._http or httpx.AsyncClient(timeout=15.0)
+        http = self._http or safe_async_client(
+            timeout=15.0,
+            follow_redirects=False,
+            allowed_hosts=_allowed_callback_hosts(),
+        )
         try:
             for attempt in range(3):
                 try:

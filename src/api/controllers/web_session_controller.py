@@ -11,7 +11,7 @@ from src.application.dtos.web_session_dtos import (
 )
 from src.application.queries.scrape_web_page_query import ScrapeWebPageQuery
 from src.application.queries.validate_web_session_query import ValidateWebSessionQuery
-from src.application.services.web_session_service import download_file
+from src.application.services.web_session_service import build_content_disposition, download_file
 from src.infrastructure.logging_config import get_logger
 
 logger = get_logger("web_session_controller")
@@ -59,7 +59,7 @@ class WebSessionController:
         return Response(
             content=content,
             media_type=content_type,
-            headers={"Content-Disposition": f'attachment; filename="{filename}"'},
+            headers={"Content-Disposition": build_content_disposition(filename)},
         )
 
     @router.post("/validate")

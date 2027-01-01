@@ -7,6 +7,7 @@ from fastapi import HTTPException, Response
 from fastapi.responses import JSONResponse
 from mediatorx import IQuery, IQueryHandler
 
+from src.api.url_guard import SafeAsyncHTTPTransport
 from src.application.services.app_config_service import app_config
 from src.application.services.test_token_config import get_mock_data, is_test_token
 from src.infrastructure.logging_config import get_logger
@@ -83,7 +84,11 @@ class ProxyMobileRestHandler(IQueryHandler[ProxyMobileRestQuery, Any]):
         params_to_forward = {name: value for name, value in (query_params or []) if value is not None}
 
         try:
-            async with httpx.AsyncClient() as client:
+            async with httpx.AsyncClient(
+                transport=SafeAsyncHTTPTransport(),
+                trust_env=False,
+                follow_redirects=False,
+            ) as client:
                 response = await client.request(
                     method,
                     target_url,

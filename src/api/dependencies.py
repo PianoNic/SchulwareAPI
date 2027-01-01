@@ -8,7 +8,7 @@ and dispatch via `mediator.send(...)`.
 from fastapi import Header, HTTPException
 from mediatorx import Mediator
 
-from src.api.url_guard import validate_base_url
+from src.api.url_guard import validate_base_url_async
 
 from src.application.commands.browser_login_command import (
     CompleteBrowserLoginCommand,
@@ -66,7 +66,7 @@ def get_mediator() -> Mediator:
     return _mediator
 
 
-def get_schulnetz_base_url(
+async def get_schulnetz_base_url(
     x_schulnetz_base_url: str | None = Header(
         default=None,
         alias="X-Schulnetz-Base-Url",
@@ -80,4 +80,4 @@ def get_schulnetz_base_url(
             status_code=400,
             detail="Missing required header 'X-Schulnetz-Base-Url'.",
         )
-    return validate_base_url(x_schulnetz_base_url)
+    return await validate_base_url_async(x_schulnetz_base_url)

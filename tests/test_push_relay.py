@@ -39,8 +39,19 @@ class FakeClient:
 
 
 @pytest.fixture(autouse=True)
-def reset_fakes():
+def reset_fakes(monkeypatch):
+    import socket
+    from src.api import url_guard
+
     FakeClient.instances.clear()
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "backend.example.ch":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_guard.socket, "getaddrinfo", fake_getaddrinfo)
 
 
 def relay(received=None, status=200, max_listeners=10):
