@@ -21,6 +21,18 @@ def upstream(monkeypatch):
 
     real_client = httpx.AsyncClient
     monkeypatch.setattr(query_module.httpx, "AsyncClient", lambda *a, **k: real_client(transport=httpx.MockTransport(handler)))
+
+    import socket
+    from src.api import url_guard
+
+    orig_getaddrinfo = socket.getaddrinfo
+
+    def fake_getaddrinfo(host, port, *args, **kwargs):
+        if host == "schulnetz.bbbaden.ch":
+            return [(socket.AF_INET, socket.SOCK_STREAM, 6, "", ("93.184.216.34", port))]
+        return orig_getaddrinfo(host, port, *args, **kwargs)
+
+    monkeypatch.setattr(url_guard.socket, "getaddrinfo", fake_getaddrinfo)
     return seen
 
 

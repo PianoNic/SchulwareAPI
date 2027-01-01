@@ -6,6 +6,8 @@ import httpx
 
 from mediatorx import IQuery, IQueryHandler
 
+from src.api.url_guard import safe_async_client
+
 from src.application.dtos.web_session_dtos import WebScrapeRequestDto, WebScrapeResponseDto
 from src.application.services.schulnetz_web_scrapers.absenz_scraper import scrape_absences
 from src.application.services.schulnetz_web_scrapers.agenda_scraper import scrape_agenda
@@ -54,7 +56,7 @@ async def _scrape_all_semester_grades(base_url: str, cookies: dict[str, str], se
     headers = {**WEB_HEADERS, "Referer": f"{base_url}/", "Sec-Fetch-Site": "same-origin"}
     if user_agent:
         headers["User-Agent"] = user_agent
-    async with httpx.AsyncClient(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as client:
+    async with safe_async_client(headers=headers, cookies=cookies, follow_redirects=True, timeout=30.0) as client:
         html = await scrape_page(base_url, cookies, "21311", session_id, transid, user_agent=user_agent, client=client)
         if html is None:
             logger.warning("grades: initial Noten page load returned None (web session expired / redirect)")

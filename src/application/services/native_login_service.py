@@ -14,6 +14,7 @@ from bs4 import BeautifulSoup
 from entrance import totp_now
 
 from src.api.auth.auth import exchange_code_for_tokens, generate_oauth_url
+from src.api.url_guard import safe_async_client
 from src.application.services.web_session_service import WEB_HEADERS, _extract_session_info
 from src.infrastructure.logging_config import get_logger
 
@@ -40,7 +41,7 @@ def totp_code_for(secret: str | None, code: str | None) -> str | None:
 
 def _client(user_agent: str | None, transport: httpx.AsyncBaseTransport | None) -> httpx.AsyncClient:
     headers = {**WEB_HEADERS, **({"User-Agent": user_agent} if user_agent else {})}
-    return httpx.AsyncClient(headers=headers, follow_redirects=False, timeout=30.0, transport=transport)
+    return safe_async_client(headers=headers, follow_redirects=False, timeout=30.0, transport=transport)
 
 
 async def detect_login_mode(base_url: str, user_agent: str | None = None, transport: httpx.AsyncBaseTransport | None = None) -> str:
